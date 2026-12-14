@@ -20,6 +20,7 @@ import { decrypt, computeCulprit } from '@geniusdebug/shared';
 import type { NormalizedFrame } from '@geniusdebug/shared';
 import { and, eq, ne, inArray, desc, isNull } from 'drizzle-orm';
 import { JwtGuard, type AuthPrincipal } from '../auth/jwt.guard';
+import { requireAdmin, assertProjectAccess } from '../access';
 import { sendEmail } from '../mailer';
 
 const WEB_URL = process.env.WEB_URL ?? 'http://localhost:5199';
@@ -90,7 +91,9 @@ export class AdminController {
   @Get('projects/:id/repository')
   @UseGuards(JwtGuard)
   async getRepo(@Req() req: Request & { user?: AuthPrincipal }, @Param('id') id: string) {
-    await this.assertProjectInOrg(req.user!.orgId, id);
+    // Project-scoped like every other read: a member must not learn the repo of
+    // a project they were never granted.
+    await assertProjectAccess(req.user!, id);
     const rows = await db
       .select({ owner: repositories.owner, name: repositories.name, defaultBranch: repositories.defaultBranch })
       .from(repositories)
@@ -191,9 +194,17 @@ export class AdminController {
   }
 
   /* --------------------------- Members (FR-ADM-6) -------------------------- */
+
+  /**
+   * Directory of the org's members. Admins see the full record (email, role,
+   * invite state) because that's the management surface; everyone else sees a
+   * minimal projection (id + name + role) — enough to render the assignee
+   * picker, without leaking teammates' emails or invite status (NFR-SEC-6).
+   */
   @Get('members')
   @UseGuards(JwtGuard)
   async listMembers(@Req() req: Request & { user?: AuthPrincipal }) {
+    const isAdmin = req.user!.role === 'admin';
     const rows = await db
       .select({
         id: users.id,
@@ -209,6 +220,9 @@ export class AdminController {
       .from(memberships)
       .innerJoin(users, eq(users.id, memberships.userId))
       .where(eq(memberships.orgId, req.user!.orgId));
+    if (!isAdmin) {
+      return rows.map((r) => ({ id: r.id, name: r.name, role: r.role }));
+    }
     const now = Date.now();
     return rows.map((r) => ({
       id: r.id,
@@ -220,14 +234,22 @@ export class AdminController {
     }));
   }
 
+  /** Only an admin may create a member; the role must be one of the two we honor. */
+  private parseRole(raw: unknown): 'admin' | 'member' {
+    if (raw === 'admin') return 'admin';
+    if (raw === 'member' || raw == null || raw === '') return 'member';
+    throw new BadRequestException("role must be 'admin' or 'member'");
+  }
+
   @Post('members')
   @UseGuards(JwtGuard)
   async invite(
     @Req() req: Request & { user?: AuthPrincipal },
     @Body() body: { name?: string; email?: string; role?: 'admin' | 'member'; projectIds?: string[] },
   ) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     if (!body.email || !body.name) throw new BadRequestException('name and email required');
+    const role = this.parseRole(body.role);
     const existing = await db.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1);
     if (existing.length > 0) throw new BadRequestException('email already a member');
     // Create the user with an unusable random password; they set their own via the
@@ -248,7 +270,7 @@ export class AdminController {
         resetExpires: expires,
       })
       .returning({ id: users.id });
-    await db.insert(memberships).values({ orgId: req.user!.orgId, userId: u[0].id, role: body.role ?? 'member' });
+    await db.insert(memberships).values({ orgId: req.user!.orgId, userId: u[0].id, role });
 
     // Invitations are project-scoped: auto-grant access to the project(s) the
     // invite was issued from (NFR-SEC-6). Only projects in the admin's org.
@@ -263,7 +285,7 @@ export class AdminController {
       }
     }
 
-    const html = buildInviteEmail(req.user!.email, body.role ?? 'member', body.email, token);
+    const html = buildInviteEmail(req.user!.email, role, body.email, token);
     const link = inviteLink(body.email, token);
     const mail = await sendEmail([body.email], "You've been invited to geniusDebug", html, req.user!.orgId);
     // eslint-disable-next-line no-console
@@ -279,7 +301,7 @@ export class AdminController {
   @Post('members/:id/reinvite')
   @UseGuards(JwtGuard)
   async reinvite(@Req() req: Request & { user?: AuthPrincipal }, @Param('id') id: string) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     const rows = await db
       .select({ email: users.email, role: memberships.role })
       .from(users)
@@ -309,11 +331,12 @@ export class AdminController {
     @Param('id') id: string,
     @Body() body: { role?: 'admin' | 'member' },
   ) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     if (id === req.user!.userId) throw new BadRequestException('cannot change your own role');
+    const role = this.parseRole(body.role);
     await db
       .update(memberships)
-      .set({ role: body.role ?? 'member' })
+      .set({ role })
       .where(and(eq(memberships.orgId, req.user!.orgId), eq(memberships.userId, id)));
     return { ok: true };
   }
@@ -321,7 +344,7 @@ export class AdminController {
   @Post('members/:id/remove')
   @UseGuards(JwtGuard)
   async removeMember(@Req() req: Request & { user?: AuthPrincipal }, @Param('id') id: string) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     if (id === req.user!.userId) throw new BadRequestException('cannot remove yourself');
     await db.delete(memberships).where(and(eq(memberships.orgId, req.user!.orgId), eq(memberships.userId, id)));
     await db.delete(users).where(and(eq(users.id, id), eq(users.orgId, req.user!.orgId), ne(users.id, req.user!.userId)));
@@ -332,7 +355,7 @@ export class AdminController {
   @Get('members/:id/projects')
   @UseGuards(JwtGuard)
   async getMemberProjects(@Req() req: Request & { user?: AuthPrincipal }, @Param('id') id: string) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     const rows = await db
       .select({ projectId: projectMembers.projectId })
       .from(projectMembers)
@@ -348,7 +371,7 @@ export class AdminController {
     @Param('id') id: string,
     @Body() body: { projectIds?: string[] },
   ) {
-    if (req.user!.role !== 'admin') throw new ForbiddenException('admin only');
+    requireAdmin(req.user!);
     const orgId = req.user!.orgId;
     // Target must be a member of this org.
     const mem = await db.select({ userId: memberships.userId }).from(memberships).where(and(eq(memberships.orgId, orgId), eq(memberships.userId, id))).limit(1);

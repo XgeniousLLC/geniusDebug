@@ -42,3 +42,12 @@ export async function hasProjectAccess(user: AuthPrincipal, projectId: string): 
 export async function assertProjectAccess(user: AuthPrincipal, projectId: string): Promise<void> {
   if (!(await hasProjectAccess(user, projectId))) throw new ForbiddenException('no access to this project');
 }
+
+/**
+ * Single choke point for admin-only surfaces (members, invites, project access
+ * grants, credentials). `role` comes from the DB on every request (see
+ * `resolvePrincipal`), so a demoted admin is refused immediately. NFR-SEC-6.
+ */
+export function requireAdmin(user: AuthPrincipal): void {
+  if (user.role !== 'admin') throw new ForbiddenException('admin only');
+}

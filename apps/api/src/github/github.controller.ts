@@ -5,7 +5,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { JwtGuard, type AuthPrincipal } from '../auth/jwt.guard';
 import { GithubService } from './github.service';
 import { encrypt } from '../crypto';
-import { accessibleProjectIds } from '../access';
+import { accessibleProjectIds, assertProjectAccess } from '../access';
 
 const API_URL = process.env.API_PUBLIC_URL ?? `http://localhost:${process.env.API_PORT ?? 4002}`;
 const WEB_URL = process.env.WEB_URL ?? 'http://localhost:5199';
@@ -107,12 +107,7 @@ export class GithubController {
   @Get('projects/:projectId/github/app')
   @UseGuards(JwtGuard)
   async currentApp(@Req() req: Request & { user?: AuthPrincipal }, @Param('projectId') projectId: string) {
-    const proj = await db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.orgId, req.user!.orgId)))
-      .limit(1);
-    if (proj.length === 0) throw new ForbiddenException('project not in org');
+    await assertProjectAccess(req.user!, projectId);
 
     const rows = await db
       .select({ id: githubApps.id, slug: githubApps.slug, ownerLogin: githubApps.ownerLogin })
@@ -171,12 +166,7 @@ export class GithubController {
     @Param('projectId') projectId: string,
     @Param('installationId') installationId: string,
   ) {
-    const proj = await db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.orgId, req.user!.orgId)))
-      .limit(1);
-    if (proj.length === 0) throw new ForbiddenException('project not in org');
+    await assertProjectAccess(req.user!, projectId);
 
     const token = await this.gh.installationTokenForProject(projectId, installationId);
     if (!token) throw new BadRequestException('no GitHub App for this installation');

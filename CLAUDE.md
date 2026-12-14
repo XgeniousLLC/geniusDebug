@@ -1030,3 +1030,47 @@ Migration 0017 (GD-208) kept failing in prod with the exact pre-fix error (`colu
 
 ### Sprint Stats
 - Total: 1  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 1  /  BLOCKED: 0
+
+## Sprint 48 — Security audit: open self-registration into the org (member injection)
+**Status:** COMPLETE (needs api redeploy)
+**Started:** 2026-12-14
+
+User reported a team member appearing in the workspace that nobody invited. Audit found the
+ingest/API auth surface was otherwise tightly gated (every member mutation already required
+`role === 'admin'` + org scoping), but the **bootstrap endpoint was still an open sign-up**:
+
+`POST /auth/register` created a user in the EXISTING org whenever one existed — `role:'member'`,
+no invite, no admin. The web UI never exposes register mode after first run (see the Login.tsx
+comment), so this was API-only and invisible. A self-registered member has no `project_members`
+grant, but `GET /members` is org-wide, so they immediately showed up in every project's
+assignee/team picker — i.e. "someone injected a team member into a project" (NFR-SEC-6).
+
+| Ticket | Title | Status | Priority | Description |
+|--------|-------|--------|----------|-------------|
+| GD-212 | Close public registration — first-run bootstrap only | DONE | CRITICAL | `AuthService.register` now refuses with 403 unless the install has **zero** users (`isFirstRun`), and runs inside a transaction guarded by `pg_advisory_xact_lock` so two concurrent first-run requests can't both mint an admin (the old code re-checked a table count outside any lock). First user is unconditionally `admin` + gets the default project. New members can only come from an admin invite (`POST /members`). |
+| GD-213 | JWT guard no longer trusts token claims for authorization | DONE | HIGH | `JwtGuard` verified the JWT then used its `role`/`orgId`/`email` claims as-is — so a **removed** member kept access for the token's lifetime (up to 14 days with "remember me"), a **demoted** admin kept admin rights, and a deleted account kept working. New `resolvePrincipal()` (shared with the SSE stream) re-reads user + membership from the DB on every request and rebuilds the principal; stale tokens 401. Verified live: demote admin → next request 403; remove member → 401. |
+| GD-214 | Fail closed when `JWT_SECRET` is missing in production | DONE | HIGH | `app.module.ts` fell back to the repo-published `'dev-only-change-me-in-prod'`. If prod ever lost the env var, anyone could sign their own admin token. Now refuses to boot under `NODE_ENV=production` without a real secret (warns if < 32 chars); dev keeps the fallback. |
+| GD-215 | `GET /members` least-privilege projection | DONE | MED | Any member could list every teammate's **email**, role and invite-pending state. Admins (management surface) still get the full record; everyone else gets `{id,name,role}` — enough for the assignee pickers in Issues/IssueDetail. |
+| GD-216 | Member mutations funnel through `requireAdmin` + role validation | DONE | MED | New `requireAdmin(user)` in `access.ts` (single choke point, documented as NFR-SEC-6). Used by invite/reinvite/role/remove/project-grant endpoints. `role` was written straight from the request body (`?? 'member'`) — now parsed to exactly `admin`/`member`, so junk like `role:"root"` can't be persisted into `memberships`. |
+| GD-217 | Project-scoped reads for GitHub surfaces | DONE | MED | `GET /projects/:id/repository`, `GET /github/projects/:id/github/app` and `.../installations/:id/repos` only checked org membership — a member with **no grant** could read another project's repo and list its installation repos (minting an installation token). Now `assertProjectAccess`. |
+| GD-218 | `seed:dev-user` refuses non-local databases | DONE | MED | The known-password fixture (`admin@geniusdebug.test` / `DevPass123!`, admin role) had no guard — one accidental run against prod would be a full auth bypass. Now aborts on `NODE_ENV=production` or a non-localhost `DATABASE_URL`. |
+
+### Sprint Stats
+- Total: 7  /  TODO: 0  /  IN_PROGRESS: 0  /  DONE: 7  /  BLOCKED: 0
+
+### Verification notes (Sprint 48)
+- Full workspace typecheck clean. Tests: ingest 9, api 14, web 6, **workers 57** green (workers
+  smoke tests need `DATABASE_URL` pointed at a migrated local DB — the repo's fallback role
+  `sharifur` doesn't exist on this machine, so they fail without it; pre-existing, unrelated).
+- Live end-to-end against a throwaway local DB (created, migrated, api booted on :4092, dropped after):
+  first-run register → 201 admin; **second register from the internet → 403** with the intended
+  message and `users` stayed at 1; admin invite works; `role:"root"` → 400; member `POST /members`
+  → 403; member `POST /members/:id/projects` → 403; member `GET /members` → only `id,name,role`;
+  token forged with the old dev fallback secret → 401; admin removed the member → that member's
+  still-valid token → 401; admin demoted → admin endpoints → 403; `NODE_ENV=production` without
+  `JWT_SECRET` → refuses to boot; `seed:dev-user` against `db.prod.example.com` → aborts.
+- Needs `api` redeploy on Coolify. Nothing to migrate (no schema change).
+- Not changed (flagged): `POST /projects/:id/setup/email` lets any member with project access send
+  one of our SES emails to an arbitrary address — intentional per brief §6 (developer onboarding),
+  but worth watching for SES abuse. `PATCH /auth/profile` lets a user change their own email with
+  no re-verification (self-service, no escalation).

@@ -1,4 +1,4 @@
-import { Injectable, ConflictException, UnauthorizedException } from '@nestjs/common';
+import { Injectable, ConflictException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
@@ -15,6 +15,10 @@ import {
 import { eq, sql as dsql } from 'drizzle-orm';
 import type { RegisterInput, LoginInput, AuthUserDto } from '@geniusdebug/shared';
 
+/** Serializes concurrent first-run registrations so exactly one admin is created. */
+const FIRST_RUN_LOCK = 918273645;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 @Injectable()
 export class AuthService {
   constructor(private readonly jwt: JwtService) {}
@@ -26,41 +30,68 @@ export class AuthService {
   }
 
   /**
-   * Register the first (or a new) user. The FIRST user also creates the org and a
-   * default project + DSN + environments + alert rule so ingest works immediately
-   * (FR-ADM-1..3, FR-SDK-2). Single-org v1 (SRS §2.6).
+   * Bootstrap the install: the FIRST user becomes the org admin and gets a
+   * default project + DSN + environments + alert rule so ingest works
+   * immediately (FR-ADM-1..3, FR-SDK-2).
+   *
+   * This endpoint is NOT a public sign-up. Once the install has any account it
+   * is closed — new team members only ever come from an admin invite
+   * (POST /members, admin-only). Without that check anyone on the internet
+   * could `POST /auth/register` and inject themselves into the existing org as
+   * a team member (NFR-SEC-6, FR-ADM-4/6).
    */
   async register(input: RegisterInput): Promise<{ token: string; user: AuthUserDto }> {
-    const existing = await db.select({ id: users.id }).from(users).where(eq(users.email, input.email)).limit(1);
-    if (existing.length > 0) throw new ConflictException('email already registered');
-
-    const firstRun = await this.isFirstRun();
-
-    // Single-org v1: reuse the org if one exists, else create it.
-    let orgId: string;
-    const orgRows = await db.select({ id: organizations.id }).from(organizations).limit(1);
-    if (orgRows.length > 0) {
-      orgId = orgRows[0].id;
-    } else {
-      const org = await db
-        .insert(organizations)
-        .values({ name: input.orgName ?? `${input.name}'s Org` })
-        .returning({ id: organizations.id });
-      orgId = org[0].id;
+    if (!(await this.isFirstRun())) {
+      throw new ForbiddenException(
+        'registration is closed — a workspace admin must invite you from Settings → Members',
+      );
     }
 
-    const passwordHash = await bcrypt.hash(input.password, 10);
-    const role: 'admin' | 'member' = firstRun ? 'admin' : 'member';
-    const user = await db
-      .insert(users)
-      .values({ orgId, email: input.email, passwordHash, name: input.name })
-      .returning({ id: users.id, email: users.email, name: users.name });
-    await db.insert(memberships).values({ orgId, userId: user[0].id, role });
+    const created = await db.transaction(async (tx) => {
+      // Re-check under an advisory lock: two simultaneous first-run requests
+      // must not both create an admin (last-writer-wins on a table count is not
+      // enough).
+      await tx.execute(dsql`select pg_advisory_xact_lock(${FIRST_RUN_LOCK})`);
+      const count = await tx.select({ c: dsql<number>`count(*)::int` }).from(users);
+      if ((count[0]?.c ?? 0) > 0) {
+        throw new ForbiddenException(
+          'registration is closed — a workspace admin must invite you from Settings → Members',
+        );
+      }
 
-    if (firstRun) await this.provisionDefaultProject(orgId, input.email);
+      const existing = await tx.select({ id: users.id }).from(users).where(eq(users.email, input.email)).limit(1);
+      if (existing.length > 0) throw new ConflictException('email already registered');
 
-    const token = this.sign({ userId: user[0].id, orgId, role, email: user[0].email });
-    return { token, user: { id: user[0].id, email: user[0].email, name: user[0].name, orgId, role } };
+      // Single-org v1: reuse the org if one exists, else create it.
+      let orgId: string;
+      const orgRows = await tx.select({ id: organizations.id }).from(organizations).limit(1);
+      if (orgRows.length > 0) {
+        orgId = orgRows[0].id;
+      } else {
+        const org = await tx
+          .insert(organizations)
+          .values({ name: input.orgName ?? `${input.name}'s Org` })
+          .returning({ id: organizations.id });
+        orgId = org[0].id;
+      }
+
+      const passwordHash = await bcrypt.hash(input.password, 10);
+      const user = await tx
+        .insert(users)
+        .values({ orgId, email: input.email, passwordHash, name: input.name })
+        .returning({ id: users.id, email: users.email, name: users.name });
+      // First user is always the org admin.
+      await tx.insert(memberships).values({ orgId, userId: user[0].id, role: 'admin' });
+      await this.provisionDefaultProject(tx, orgId, input.email);
+
+      return { id: user[0].id, email: user[0].email, name: user[0].name, orgId };
+    });
+
+    const token = this.sign({ userId: created.id, orgId: created.orgId, role: 'admin', email: created.email });
+    return {
+      token,
+      user: { id: created.id, email: created.email, name: created.name, orgId: created.orgId, role: 'admin' },
+    };
   }
 
   async login(input: LoginInput): Promise<{ token: string; user: AuthUserDto }> {
@@ -86,21 +117,21 @@ export class AuthService {
     return { token, user: { id: rows[0].id, email: rows[0].email, name: rows[0].name, orgId: rows[0].orgId, role } };
   }
 
-  private async provisionDefaultProject(orgId: string, ownerEmail: string): Promise<void> {
-    const proj = await db
+  private async provisionDefaultProject(tx: Tx, orgId: string, ownerEmail: string): Promise<void> {
+    const proj = await tx
       .insert(projects)
       .values({ orgId, name: 'Taskip', slug: 'taskip', platform: 'javascript-nextjs' })
       .returning({ id: projects.id });
     const projectId = proj[0].id;
 
     const publicKey = randomBytes(16).toString('hex');
-    await db.insert(dsnKeys).values({ projectId, publicKey, rateLimit: 3000 });
+    await tx.insert(dsnKeys).values({ projectId, publicKey, rateLimit: 3000 });
 
     for (const name of ['vercel-production', 'preview', 'development']) {
-      await db.insert(environments).values({ projectId, name });
+      await tx.insert(environments).values({ projectId, name });
     }
 
-    await db.insert(alertRules).values({
+    await tx.insert(alertRules).values({
       projectId,
       name: 'Default — new & regressed issues',
       conditions: { new: true, regression: true },
