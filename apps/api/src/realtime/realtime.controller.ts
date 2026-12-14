@@ -4,7 +4,7 @@ import type { Request, Response } from 'express';
 import IORedis from 'ioredis';
 import { redisOptions } from '@geniusdebug/shared';
 import { accessibleProjectIds } from '../access';
-import type { AuthPrincipal } from '../auth/jwt.guard';
+import { resolvePrincipal, type AuthPrincipal } from '../auth/jwt.guard';
 
 const REALTIME_CHANNEL = 'realtime';
 const url = process.env.REDIS_URL ?? 'redis://localhost:6379';
@@ -28,7 +28,9 @@ export class RealtimeController {
   ) {
     let principal: AuthPrincipal;
     try {
-      principal = this.jwt.verify<AuthPrincipal>(token ?? '');
+      // Same fresh-principal resolution as JwtGuard: a removed member's token
+      // must not keep streaming their projects' activity.
+      principal = await resolvePrincipal(this.jwt, token ?? '');
     } catch {
       res.status(401).end();
       return;

@@ -27,10 +27,38 @@ class HealthController {
   }
 }
 
+const DEV_JWT_SECRET = 'dev-only-change-me-in-prod';
+
+/**
+ * Signing key resolution (NFR-SEC-2). A JWT is the only thing standing between
+ * the internet and the admin API, so the key must never fall back to a value
+ * that is published in this repo. In production we refuse to boot without a
+ * real secret rather than silently accepting forgeable tokens.
+ */
+function resolveJwtSecret(): string {
+  const secret = process.env.JWT_SECRET?.trim();
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!secret || secret === DEV_JWT_SECRET) {
+    if (isProd) {
+      throw new Error(
+        '[api] refusing to start: JWT_SECRET is not set. Set a unique random secret ' +
+          '(e.g. `openssl rand -hex 32`) — with the built-in development fallback anyone ' +
+          'can forge an admin token and add themselves to any project.',
+      );
+    }
+    return DEV_JWT_SECRET;
+  }
+  if (isProd && secret.length < 32) {
+    // eslint-disable-next-line no-console
+    console.warn('[api] JWT_SECRET is shorter than 32 characters — use `openssl rand -hex 32`.');
+  }
+  return secret;
+}
+
 @Module({
   imports: [
     JwtModule.register({
-      secret: process.env.JWT_SECRET ?? 'dev-only-change-me-in-prod',
+      secret: resolveJwtSecret(),
       signOptions: { expiresIn: process.env.JWT_EXPIRES_IN ?? '7d' },
     }),
   ],

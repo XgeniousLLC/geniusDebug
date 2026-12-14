@@ -8,14 +8,39 @@ import { eq } from 'drizzle-orm';
  * Local-dev-only fixture: a known-password admin account so `npm run dev` +
  * the web login page always has working test credentials, without touching
  * any real registered account. Idempotent — safe to re-run (resets the
- * password if the account already exists). Never wired into prod (no script
- * calls this automatically; deploy pipelines don't run `seed:dev-user`).
+ * password if the account already exists).
+ *
+ * HARD GUARD: refuses to run against anything but a local development
+ * database. A known-password admin account existing in production would be a
+ * complete authentication bypass, so this must never run there by accident.
  */
 const DEV_EMAIL = 'admin@geniusdebug.test';
 const DEV_PASSWORD = 'DevPass123!';
 const DEV_NAME = 'Dev Test Admin';
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function assertLocalDatabase(): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('seed:dev-user is development-only — refusing to run with NODE_ENV=production');
+  }
+  const url = process.env.DATABASE_URL ?? '';
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    host = '';
+  }
+  if (!LOCAL_HOSTS.has(host)) {
+    throw new Error(
+      `seed:dev-user is development-only — DATABASE_URL points at "${host || 'an unknown host'}". ` +
+        'A known-password admin account must never be created outside a local dev database.',
+    );
+  }
+}
+
 async function main() {
+  assertLocalDatabase();
   const passwordHash = await bcrypt.hash(DEV_PASSWORD, 10);
 
   const existing = await db.select({ id: users.id, orgId: users.orgId }).from(users).where(eq(users.email, DEV_EMAIL)).limit(1);
